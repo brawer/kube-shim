@@ -51,7 +51,10 @@ pub struct Pod {
 /// stored job spec. A real Job always names its container; a spec
 /// without one (or one that doesn't parse) falls back to the pod's own
 /// name, so the list is never empty.
-fn container_for(job_spec: &str, pod_name: &str) -> Container {
+///
+/// `pub(crate)`: `api::logs` checks a `?container=` against this same
+/// name, so the name kubectl copies from the Pod always passes.
+pub(crate) fn container_for(job_spec: &str, pod_name: &str) -> Container {
     let spec: serde_json::Value = serde_json::from_str(job_spec).unwrap_or_default();
     let container = spec.pointer("/template/spec/containers/0");
     let field = |key: &str| {

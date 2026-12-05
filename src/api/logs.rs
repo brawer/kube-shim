@@ -36,10 +36,10 @@ use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 use std::sync::Arc;
 
-/// The `PodLogOptions` query parameters kube-shim reads. `container` and
-/// `insecureSkipTLSVerifyBackend` aren't listed: every pod has exactly
-/// one container, and there is no kubelet connection to skip TLS
-/// verification for.
+/// The `PodLogOptions` query parameters kube-shim reads.
+/// `insecureSkipTLSVerifyBackend` isn't listed: there is no kubelet
+/// connection to skip TLS verification for. Every pod has exactly one
+/// container, so `container` only has to name that one (or be empty).
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogQueryParams {
@@ -54,6 +54,7 @@ pub struct LogQueryParams {
     #[serde(default)]
     pub previous: bool,
     pub stream: Option<String>,
+    pub container: Option<String>,
 }
 
 /// `LogQueryParams`, validated the way the API server validates
@@ -168,6 +169,7 @@ impl LogOptions {
 
 struct JobRow {
     status: String,
+    spec: String,
     worker_ssh_ip: Option<String>,
     cached_logs: Option<String>,
     cached_logs_timestamped: bool,
@@ -179,7 +181,7 @@ async fn find_job(
     name: &str,
 ) -> anyhow::Result<Option<JobRow>> {
     let row = sqlx::query(
-        "SELECT status, worker_ssh_ip, cached_logs, cached_logs_timestamped FROM jobs \
+        "SELECT status, worker_ssh_ip, cached_logs, cached_logs_timestamped, spec FROM jobs \
          WHERE namespace = ? AND name = ?",
     )
     .bind(namespace)
@@ -192,6 +194,7 @@ async fn find_job(
         worker_ssh_ip: row.get(1),
         cached_logs: row.get(2),
         cached_logs_timestamped: row.get::<i64, _>(3) != 0,
+        spec: row.get(4),
     }))
 }
 
@@ -239,6 +242,20 @@ pub async fn get_pod_log(
             );
         }
     };
+
+    // Same message and code as the real API server for a container the
+    // pod doesn't have, instead of quietly returning the one container's
+    // logs for a typo'd `-c`.
+    if let Some(container) = params.container.as_deref().filter(|c| !c.is_empty()) {
+        let actual = super::pods::container_for(&job.spec, &name).name;
+        if container != actual {
+            return k8s_status::status_error(
+                StatusCode::BAD_REQUEST,
+                "BadRequest",
+                format!("container {container} is not valid for pod {name}"),
+            );
+        }
+    }
 
     let live = job.status == "ContainerRunning"
         && job.worker_ssh_ip.is_some()
@@ -592,6 +609,53 @@ mod tests {
             private_key: String::new(),
             port: crate::ssh::SSH_PORT,
         }
+    }
+
+    #[tokio::test]
+    async fn test_container_param_must_name_the_pods_container() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (id, name, namespace, spec, status, cached_logs, \
+             cached_logs_timestamped, created_at, updated_at, version) \
+             VALUES ('j1', 'done-job', 'default', ?, 'Archived', ?, 1, 0, 0, 1)",
+        )
+        .bind(
+            serde_json::json!({"template": {"spec": {"containers": [{"name": "main", "image": "x"}]}}})
+                .to_string(),
+        )
+        .bind(TIMESTAMPED)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let router = test_router(pool, no_ssh()).await;
+
+        for query in ["container=main", "container="] {
+            let (status, _) = body_of(router.clone(), log_request_query("done-job", query)).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+        }
+        let (status, body) = body_of(router, log_request_query("done-job", "container=typo")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["kind"], "Status");
+        assert_eq!(
+            json["message"],
+            "container typo is not valid for pod done-job"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_container_param_falls_back_to_the_pod_name() {
+        // A stored spec naming no container: the Pod GET reports the pod
+        // name as the container, so kubectl sends that back.
+        let router = archived_job_router(TIMESTAMPED, true).await;
+        let (status, _) = body_of(
+            router.clone(),
+            log_request_query("done-job", "container=done-job"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = body_of(router, log_request_query("done-job", "container=main")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
