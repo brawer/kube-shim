@@ -15,15 +15,47 @@
 //! up in `workload`'s server-plan table -- the whole point of "actual
 //! metrics, not fake numbers" applies to a node's own capacity just as
 //! much as to usage.
+//!
+//! The rest of a real Node's fields that `kubectl get nodes` prints
+//! (issue #159) are just as real: `creationTimestamp` is when the
+//! provider created the worker VM (`job_resources`), `status.addresses`
+//! its private and public IPv4 addresses, and `status.nodeInfo` what
+//! `reconcile::metrics_collector` read from it -- except
+//! `kubeletVersion`, which is kube-shim's own version, since kube-shim
+//! does the kubelet's job for this node.
 
-use super::metrics::real_worker_samples;
+use super::metrics::{real_worker_samples, NodeDetails};
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeMetadata {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_timestamp: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NodeAddress {
+    #[serde(rename = "type")]
+    pub address_type: String,
+    pub address: String,
+}
+
+/// Kubernetes' `NodeSystemInfo`, with the fields kube-shim knows. A
+/// field it doesn't know is an empty string, as the real type's
+/// `json:"..."` tags (no `omitempty`) would serialize it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeSystemInfo {
+    pub kernel_version: String,
+    pub os_image: String,
+    pub container_runtime_version: String,
+    pub kubelet_version: String,
+    pub operating_system: String,
+    pub architecture: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,6 +72,7 @@ pub struct NodeCondition {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeStatus {
     /// `allocatable` is the same as `capacity`: there's no
     /// system-reserved overhead to subtract, since nothing but the
@@ -47,6 +80,9 @@ pub struct NodeStatus {
     pub capacity: NodeResources,
     pub allocatable: NodeResources,
     pub conditions: Vec<NodeCondition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<NodeAddress>,
+    pub node_info: NodeSystemInfo,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,6 +102,44 @@ pub struct NodeList {
     pub items: Vec<Node>,
 }
 
+/// The worker's addresses, private first, as a real Node lists its
+/// `InternalIP` before its `ExternalIP`.
+fn addresses_for(node: &NodeDetails) -> Vec<NodeAddress> {
+    [
+        ("InternalIP", &node.private_ipv4),
+        ("ExternalIP", &node.public_ipv4),
+    ]
+    .into_iter()
+    .filter_map(|(address_type, ip)| {
+        ip.as_ref().map(|ip| NodeAddress {
+            address_type: address_type.to_string(),
+            address: ip.clone(),
+        })
+    })
+    .collect()
+}
+
+/// `uname -m`'s machine name in the Go `GOARCH` form a Node reports.
+fn goarch(machine: &str) -> String {
+    match machine {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+    .to_string()
+}
+
+fn node_info_for(node: &NodeDetails) -> NodeSystemInfo {
+    NodeSystemInfo {
+        kernel_version: node.kernel_version.clone().unwrap_or_default(),
+        os_image: node.os_image.clone().unwrap_or_default(),
+        container_runtime_version: node.container_runtime_version.clone().unwrap_or_default(),
+        kubelet_version: concat!("kube-shim/", env!("CARGO_PKG_VERSION")).to_string(),
+        operating_system: "linux".to_string(),
+        architecture: node.architecture.as_deref().map(goarch).unwrap_or_default(),
+    }
+}
+
 pub async fn list_nodes(
     State(pool): State<SqlitePool>,
 ) -> Result<Json<NodeList>, (StatusCode, String)> {
@@ -83,7 +157,10 @@ pub async fn list_nodes(
             Node {
                 api_version: "v1".to_string(),
                 kind: "Node".to_string(),
-                metadata: NodeMetadata { name: s.vm_name },
+                metadata: NodeMetadata {
+                    name: s.vm_name,
+                    creation_timestamp: s.node.created_at.map(super::secret::rfc3339),
+                },
                 status: NodeStatus {
                     allocatable: NodeResources {
                         cpu: resources.cpu.clone(),
@@ -94,6 +171,8 @@ pub async fn list_nodes(
                         condition_type: "Ready".to_string(),
                         status: "True".to_string(),
                     }],
+                    addresses: addresses_for(&s.node),
+                    node_info: node_info_for(&s.node),
                 },
             }
         })
@@ -175,6 +254,79 @@ mod tests {
         assert_eq!(list.items[0].status.capacity.memory, "2097152Ki");
         assert_eq!(list.items[0].status.conditions[0].condition_type, "Ready");
         assert_eq!(list.items[0].status.conditions[0].status, "True");
+    }
+
+    #[tokio::test]
+    async fn test_list_nodes_fills_age_version_and_wide_columns() {
+        // Issue #159: `kubectl get nodes` showed AGE <unknown> and an
+        // empty VERSION.
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job_with_vm(&pool, "j1", "kube-shim-worker-a").await;
+        insert_sample(&pool, "j1", 2_147_483_648, 2).await;
+        crate::job_resources::record_created(
+            &pool,
+            "j1",
+            crate::job_resources::SERVER,
+            "srv-1",
+            "kube-shim-worker-a",
+            1_764_158_400,
+        )
+        .await
+        .unwrap();
+        crate::job_resources::set_public_ipv4(&pool, "j1", "203.0.113.7")
+            .await
+            .unwrap();
+        crate::job_resources::set_private_ipv4(&pool, "j1", "10.4.0.1")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE worker_metrics SET os_image = 'Ubuntu 24.04.1 LTS', \
+             kernel_version = '6.8.0-48-generic', architecture = 'x86_64', \
+             container_runtime_version = 'podman://4.9.3' WHERE job_id = 'j1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let Json(list) = list_nodes(State(pool)).await.unwrap();
+        let node = serde_json::to_value(&list.items[0]).unwrap();
+        assert_eq!(
+            node["metadata"]["creationTimestamp"],
+            "2025-11-26T12:00:00Z"
+        );
+        assert_eq!(
+            node["status"]["addresses"],
+            serde_json::json!([
+                {"type": "InternalIP", "address": "10.4.0.1"},
+                {"type": "ExternalIP", "address": "203.0.113.7"},
+            ])
+        );
+        let info = &node["status"]["nodeInfo"];
+        assert_eq!(info["architecture"], "amd64");
+        assert_eq!(info["operatingSystem"], "linux");
+
+        let mut list_json = serde_json::to_value(&list).unwrap();
+        list_json["kind"] = "NodeList".into();
+        let now = chrono::DateTime::from_timestamp(1_764_158_400 + 3 * 86_400, 0).unwrap();
+        let table =
+            crate::table::to_table(&list_json, "v1", crate::table::IncludeObject::None, now)
+                .unwrap();
+        let cells = &table["rows"][0]["cells"];
+        assert_eq!(
+            cells,
+            &serde_json::json!([
+                "kube-shim-worker-a",
+                "Ready",
+                "<none>",
+                "3d",
+                concat!("kube-shim/", env!("CARGO_PKG_VERSION")),
+                "10.4.0.1",
+                "203.0.113.7",
+                "Ubuntu 24.04.1 LTS",
+                "6.8.0-48-generic",
+                "podman://4.9.3",
+            ])
+        );
     }
 
     #[tokio::test]

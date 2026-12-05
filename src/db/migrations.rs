@@ -87,6 +87,16 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("jobs", "labels", "TEXT"),
     ("jobs", "annotations", "TEXT"),
     ("jobs", "cronjob_uid", "TEXT"),
+    // Issue #159: what `kubectl get nodes -o wide` shows for a worker
+    // VM. Its address on the provider's private network (the Node's
+    // `InternalIP`), and the OS image, kernel, architecture and podman
+    // version `reconcile::metrics_collector` reads from it. NULL until
+    // known, and for workers from before these columns.
+    ("job_resources", "private_ipv4", "TEXT"),
+    ("worker_metrics", "os_image", "TEXT"),
+    ("worker_metrics", "kernel_version", "TEXT"),
+    ("worker_metrics", "architecture", "TEXT"),
+    ("worker_metrics", "container_runtime_version", "TEXT"),
 ];
 
 pub async fn run(pool: &SqlitePool) -> Result<()> {

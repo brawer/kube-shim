@@ -115,26 +115,29 @@ struct IpAddress {
     address: String,
 }
 
-fn extract_public_ips(ip_addresses: &Option<IpAddresses>) -> (Option<String>, Option<String>) {
+/// The server's public IPv4 and IPv6 addresses, and its IPv4 address
+/// on UpCloud's private "utility" network.
+fn extract_ips(
+    ip_addresses: &Option<IpAddresses>,
+) -> (Option<String>, Option<String>, Option<String>) {
     let mut ipv4 = None;
     let mut ipv6 = None;
+    let mut private_ipv4 = None;
     if let Some(ip_addresses) = ip_addresses {
         for ip in &ip_addresses.ip_address {
-            if ip.access != "public" {
-                continue;
-            }
-            match ip.family.as_str() {
-                "IPv4" => ipv4 = Some(ip.address.clone()),
-                "IPv6" => ipv6 = Some(ip.address.clone()),
+            match (ip.access.as_str(), ip.family.as_str()) {
+                ("public", "IPv4") => ipv4 = Some(ip.address.clone()),
+                ("public", "IPv6") => ipv6 = Some(ip.address.clone()),
+                ("utility", "IPv4") => private_ipv4 = Some(ip.address.clone()),
                 _ => {}
             }
         }
     }
-    (ipv4, ipv6)
+    (ipv4, ipv6, private_ipv4)
 }
 
 fn to_server(object: ServerObject) -> Server {
-    let (public_ipv4, public_ipv6) = extract_public_ips(&object.ip_addresses);
+    let (public_ipv4, public_ipv6, private_ipv4) = extract_ips(&object.ip_addresses);
     let boot_disk_id = extract_boot_disk_id(&object.storage_devices);
     Server {
         id: object.uuid,
@@ -142,6 +145,7 @@ fn to_server(object: ServerObject) -> Server {
         state: object.state,
         public_ipv4,
         public_ipv6,
+        private_ipv4,
         boot_disk_id,
     }
 }
@@ -293,6 +297,7 @@ pub(super) async fn list_servers(
             state: s.state,
             public_ipv4: None,
             public_ipv6: None,
+            private_ipv4: None,
             boot_disk_id: None,
         })
         .collect())
@@ -350,6 +355,7 @@ mod tests {
         assert_eq!(server.state, "maintenance");
         assert_eq!(server.public_ipv4.as_deref(), Some("94.237.90.144"));
         assert_eq!(server.public_ipv6.as_deref(), Some("2a04::1"));
+        assert_eq!(server.private_ipv4.as_deref(), Some("10.4.0.1"));
         assert_eq!(server.boot_disk_id.as_deref(), Some("01ab-boot"));
     }
 

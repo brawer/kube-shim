@@ -87,6 +87,18 @@ pub async fn set_public_ipv4(pool: &SqlitePool, job_id: &str, ip: &str) -> Resul
     Ok(())
 }
 
+/// Records the worker VM's IPv4 address on the provider's private
+/// network -- the Node's `InternalIP` (issue #159).
+pub async fn set_private_ipv4(pool: &SqlitePool, job_id: &str, ip: &str) -> Result<()> {
+    sqlx::query("UPDATE job_resources SET private_ipv4 = ? WHERE job_id = ? AND kind = ?")
+        .bind(ip)
+        .bind(job_id)
+        .bind(SERVER)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Records that the provider deleted this job's resource of `kind`.
 /// Keeps the first deletion time if called again.
 pub async fn record_deleted(pool: &SqlitePool, job_id: &str, kind: &str, now: i64) -> Result<()> {

@@ -1143,6 +1143,9 @@ async fn handle_vm_creating(
                 set_worker_ssh_ip(pool, job_id, ip).await?;
                 job_resources::set_public_ipv4(pool, job_id, ip).await?;
             }
+            if let Some(ip) = &server.private_ipv4 {
+                job_resources::set_private_ipv4(pool, job_id, ip).await?;
+            }
             if let Some(boot_disk_id) = &server.boot_disk_id {
                 job_resources::set_boot_disk_id(pool, job_id, boot_disk_id).await?;
             }
