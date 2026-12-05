@@ -76,6 +76,22 @@ pub(crate) struct WorkerSample {
     pub node_memory_used_bytes: i64,
     pub node_cpu_count: u32,
     pub sampled_at: i64,
+    /// What `api::nodes` needs beyond the metrics (issue #159): when
+    /// the worker VM was created and its addresses (`job_resources`),
+    /// and what it runs (`reconcile::metrics_collector`). Each `None`
+    /// when not known.
+    pub node: NodeDetails,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct NodeDetails {
+    pub created_at: Option<i64>,
+    pub public_ipv4: Option<String>,
+    pub private_ipv4: Option<String>,
+    pub os_image: Option<String>,
+    pub kernel_version: Option<String>,
+    pub architecture: Option<String>,
+    pub container_runtime_version: Option<String>,
 }
 
 pub(crate) async fn real_worker_samples(
@@ -93,9 +109,14 @@ pub(crate) async fn real_worker_samples(
         "SELECT jobs.name, jobs.namespace, jobs.worker_vm_name, jobs.status, \
                 worker_metrics.cpu_millicores, worker_metrics.memory_usage_bytes, \
                 worker_metrics.node_memory_total_bytes, worker_metrics.node_memory_used_bytes, \
-                worker_metrics.node_cpu_count, worker_metrics.sampled_at \
+                worker_metrics.node_cpu_count, worker_metrics.sampled_at, \
+                job_resources.created_at, job_resources.public_ipv4, job_resources.private_ipv4, \
+                worker_metrics.os_image, worker_metrics.kernel_version, \
+                worker_metrics.architecture, worker_metrics.container_runtime_version \
          FROM worker_metrics \
          JOIN jobs ON worker_metrics.job_id = jobs.id \
+         LEFT JOIN job_resources ON job_resources.job_id = jobs.id \
+              AND job_resources.kind = 'server' \
          WHERE jobs.worker_vm_name IS NOT NULL",
     )
     .fetch_all(pool)
@@ -114,6 +135,15 @@ pub(crate) async fn real_worker_samples(
             node_memory_used_bytes: row.get(7),
             node_cpu_count: row.get::<i64, _>(8) as u32,
             sampled_at: row.get(9),
+            node: NodeDetails {
+                created_at: row.get(10),
+                public_ipv4: row.get(11),
+                private_ipv4: row.get(12),
+                os_image: row.get(13),
+                kernel_version: row.get(14),
+                architecture: row.get(15),
+                container_runtime_version: row.get(16),
+            },
         })
         .collect())
 }

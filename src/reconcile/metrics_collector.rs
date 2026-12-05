@@ -71,6 +71,13 @@
 //! are optional in the same way container stats are: a worker whose
 //! `/proc` output doesn't parse still gets its node-health sample
 //! recorded, just with these columns left `NULL`.
+//!
+//! **So does what the worker runs (issue #159).** A last section reads
+//! `uname -r`, `uname -m`, `/etc/os-release`'s `PRETTY_NAME` and
+//! `podman --version`, for the Node's `status.nodeInfo` (`kubectl get
+//! nodes -o wide`'s KERNEL-VERSION, OS-IMAGE and CONTAINER-RUNTIME).
+//! Optional like the `/proc` sections: a line that's missing or empty
+//! leaves its column `NULL`.
 
 use crate::reconcile::job::is_pre_completion_state;
 use crate::ssh::{self, WorkerSshConfig};
@@ -115,7 +122,12 @@ fn collection_command() -> String {
          echo '{SEP}'; \
          grep -E '^(pgfault|pgmajfault|pswpin|pswpout) ' /proc/vmstat; \
          echo '{SEP}'; \
-         grep -E '^(Mapped|Cached|AnonPages):' /proc/meminfo"
+         grep -E '^(Mapped|Cached|AnonPages):' /proc/meminfo; \
+         echo '{SEP}'; \
+         uname -r; \
+         uname -m; \
+         (. /etc/os-release 2>/dev/null; echo \"$PRETTY_NAME\"); \
+         podman --version 2>/dev/null"
     )
 }
 
@@ -144,6 +156,39 @@ struct Sample {
     /// `None` when the `/proc/vmstat`/`/proc/meminfo` sections are
     /// missing or don't parse -- see this module's own top-level docs.
     vm: Option<VmStats>,
+    system: SystemInfo,
+}
+
+/// What the worker VM runs, for the Node's `status.nodeInfo`. Each
+/// field is `None` when its line was missing or empty.
+#[derive(Debug, PartialEq, Default)]
+struct SystemInfo {
+    kernel_version: Option<String>,
+    architecture: Option<String>,
+    os_image: Option<String>,
+    /// In the Node API's `<runtime>://<version>` form, such as
+    /// `podman://4.9.3`.
+    container_runtime_version: Option<String>,
+}
+
+/// Parses the last section: `uname -r`, `uname -m`, `PRETTY_NAME` and
+/// `podman --version` (`podman version 4.9.3`), one per line.
+fn parse_system_info(section: &str) -> SystemInfo {
+    let mut lines = section.lines().map(str::trim);
+    let mut next = || lines.next().filter(|l| !l.is_empty()).map(str::to_string);
+    let kernel_version = next();
+    let architecture = next();
+    let os_image = next();
+    let container_runtime_version = next().and_then(|line| {
+        line.strip_prefix("podman version ")
+            .map(|version| format!("podman://{}", version.trim()))
+    });
+    SystemInfo {
+        kernel_version,
+        architecture,
+        os_image,
+        container_runtime_version,
+    }
 }
 
 /// The `/proc/vmstat` counters and `/proc/meminfo` gauges Phase 18
@@ -316,6 +361,11 @@ fn parse_sample(stdout: &str) -> Option<Sample> {
     // rather than failing the whole sample.
     let vmstat_section = sections.next().map(str::trim);
     let meminfo_section = sections.next().map(str::trim);
+    // Optional (issue #159), the same way.
+    let system = sections
+        .next()
+        .map(|section| parse_system_info(section.trim()))
+        .unwrap_or_default();
 
     let containers = parse_podman_stats(stats_section)?;
     let (node_memory_total_bytes, node_memory_used_bytes, node_cpu_count, node_load1) =
@@ -331,6 +381,7 @@ fn parse_sample(stdout: &str) -> Option<Sample> {
             (Some(vmstat), Some(meminfo)) => parse_vm_stats(vmstat, meminfo),
             _ => None,
         },
+        system,
     })
 }
 
@@ -361,8 +412,9 @@ async fn upsert_sample(pool: &SqlitePool, job_id: &str, sample: &Sample) -> Resu
         "INSERT INTO worker_metrics \
          (job_id, cpu_millicores, memory_usage_bytes, node_memory_total_bytes, \
           node_memory_used_bytes, node_cpu_count, node_load1, sampled_at, \
-          pgfault, pgmajfault, pswpin, pswpout, mapped_bytes, cached_bytes, anon_bytes) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+          pgfault, pgmajfault, pswpin, pswpout, mapped_bytes, cached_bytes, anon_bytes, \
+          os_image, kernel_version, architecture, container_runtime_version) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(job_id) DO UPDATE SET \
              cpu_millicores = excluded.cpu_millicores, \
              memory_usage_bytes = excluded.memory_usage_bytes, \
@@ -377,7 +429,11 @@ async fn upsert_sample(pool: &SqlitePool, job_id: &str, sample: &Sample) -> Resu
              pswpout = excluded.pswpout, \
              mapped_bytes = excluded.mapped_bytes, \
              cached_bytes = excluded.cached_bytes, \
-             anon_bytes = excluded.anon_bytes",
+             anon_bytes = excluded.anon_bytes, \
+             os_image = excluded.os_image, \
+             kernel_version = excluded.kernel_version, \
+             architecture = excluded.architecture, \
+             container_runtime_version = excluded.container_runtime_version",
     )
     .bind(job_id)
     .bind(cpu_millicores)
@@ -394,6 +450,10 @@ async fn upsert_sample(pool: &SqlitePool, job_id: &str, sample: &Sample) -> Resu
     .bind(vm_field(|vm| vm.mapped_bytes))
     .bind(vm_field(|vm| vm.cached_bytes))
     .bind(vm_field(|vm| vm.anon_bytes))
+    .bind(&sample.system.os_image)
+    .bind(&sample.system.kernel_version)
+    .bind(&sample.system.architecture)
+    .bind(&sample.system.container_runtime_version)
     .execute(pool)
     .await?;
     Ok(())
@@ -732,6 +792,38 @@ mod tests {
         assert_eq!(sample.node_cpu_count, 4);
     }
 
+    #[test]
+    fn test_parse_sample_reads_system_info() {
+        // Issue #159: the last section, as Ubuntu 24.04 with apt's
+        // podman prints it.
+        let stdout = format!(
+            "[]\n{SEP}\n8000000000 4000000000\n{SEP}\n4\n{SEP}\n1.00 0.90 0.80 1/200 999\n\
+             {SEP}\npgfault 1\npgmajfault 0\npswpin 0\npswpout 0\n\
+             {SEP}\nCached: 1 kB\nAnonPages: 1 kB\nMapped: 1 kB\n\
+             {SEP}\n6.8.0-48-generic\nx86_64\nUbuntu 24.04.1 LTS\npodman version 4.9.3\n"
+        );
+        let sample = parse_sample(&stdout).unwrap();
+        assert_eq!(
+            sample.system,
+            SystemInfo {
+                kernel_version: Some("6.8.0-48-generic".to_string()),
+                architecture: Some("x86_64".to_string()),
+                os_image: Some("Ubuntu 24.04.1 LTS".to_string()),
+                container_runtime_version: Some("podman://4.9.3".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_system_info_without_os_release_or_podman() {
+        // An empty PRETTY_NAME line keeps podman's line in its place.
+        let system = parse_system_info("6.8.0\naarch64\n\n");
+        assert_eq!(system.kernel_version.as_deref(), Some("6.8.0"));
+        assert_eq!(system.architecture.as_deref(), Some("aarch64"));
+        assert_eq!(system.os_image, None);
+        assert_eq!(system.container_runtime_version, None);
+    }
+
     #[tokio::test]
     async fn test_upsert_sample_stores_vm_stats() {
         let pool = crate::db::init_pool(":memory:").await.unwrap();
@@ -750,8 +842,22 @@ mod tests {
                 cached_bytes: 8192,
                 anon_bytes: 1024,
             }),
+            system: SystemInfo {
+                kernel_version: Some("6.8.0-48-generic".to_string()),
+                architecture: Some("x86_64".to_string()),
+                os_image: Some("Ubuntu 24.04.1 LTS".to_string()),
+                container_runtime_version: Some("podman://4.9.3".to_string()),
+            },
         };
         upsert_sample(&pool, "j1", &sample).await.unwrap();
+        let (os_image, runtime): (String, String) = sqlx::query_as(
+            "SELECT os_image, container_runtime_version FROM worker_metrics WHERE job_id = 'j1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(os_image, "Ubuntu 24.04.1 LTS");
+        assert_eq!(runtime, "podman://4.9.3");
         let (pgmajfault, mapped): (i64, i64) = sqlx::query_as(
             "SELECT pgmajfault, mapped_bytes FROM worker_metrics WHERE job_id = 'j1'",
         )

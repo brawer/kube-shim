@@ -4,6 +4,27 @@
 //! otherwise -- `api::logs`'s own `/log` subresource is the only other
 //! place "pod name" means anything (see that module's docs on the 1:1
 //! job/pod mapping, which this reuses).
+//!
+//! **What `kubectl get pod` prints (issue #159).** Besides the phase,
+//! the Pod carries what upstream's `printPod` reads, derived from the
+//! job's own state:
+//!
+//! - `spec.nodeName` is the worker VM, once one exists -- the job's
+//!   pod is scheduled the moment its VM is created. Until then there is
+//!   no `containerStatuses`, as for an unscheduled real pod.
+//! - `status.containerStatuses[0]` is `waiting` (`ContainerCreating`)
+//!   while the VM is still being set up, `running` and ready once the
+//!   job reaches `ContainerRunning`, and `terminated` with the
+//!   container's exit code (`Completed` or `Error`) after that.
+//!   `restartCount` is always 0: kube-shim never restarts a container.
+//! - A run that failed without the container exiting (a deadline, a
+//!   worker that never started it) has no exit code to report. Its
+//!   container status is left out and `status.reason`/`message` say
+//!   why instead, from the `Failed` event, as a real pod does for
+//!   `DeadlineExceeded`.
+//! - `status.hostIP` is the worker's public IPv4. There is no
+//!   `podIPs`: the container sits on podman's default bridge network,
+//!   whose address can't be reached from outside the worker VM.
 
 use super::secret::ObjectMeta;
 use crate::reconcile::job::RUN_FAILED_SQL;
@@ -28,13 +49,78 @@ pub struct Container {
 /// when none is given, and panics if the list is empty (issue #155), so
 /// it always holds exactly one entry.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PodSpec {
     pub containers: Vec<Container>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+}
+
+/// Kubernetes' `ContainerState`: exactly one of the three is set.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContainerState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<ContainerStateWaiting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<ContainerStateRunning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminated: Option<ContainerStateTerminated>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContainerStateWaiting {
+    pub reason: String,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerStateRunning {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerStateTerminated {
+    pub exit_code: i64,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerStatus {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    pub ready: bool,
+    pub started: bool,
+    pub restart_count: i64,
+    pub state: ContainerState,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostIp {
+    pub ip: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PodStatus {
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "hostIP")]
+    pub host_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "hostIPs")]
+    pub host_ips: Vec<HostIp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub container_statuses: Vec<ContainerStatus>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,12 +186,86 @@ pub(crate) fn phase_for(status: &str, failed: bool) -> &'static str {
     }
 }
 
+/// What `container_status_for` derives a container's status from: one
+/// job row, plus the time of its `ContainerRunning` event.
+struct Run<'a> {
+    phase: &'a str,
+    scheduled: bool,
+    exit_code: Option<i64>,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+}
+
+/// The pod's one container status, or `None` when there is nothing
+/// honest to report: the pod isn't scheduled yet, or its run failed
+/// without the container exiting (see this module's docs).
+fn container_status_for(container: &Container, run: &Run) -> Option<ContainerStatus> {
+    let time = |t: Option<i64>| t.map(super::secret::rfc3339);
+    let state = match run.phase {
+        "Pending" if run.scheduled => ContainerState {
+            waiting: Some(ContainerStateWaiting {
+                reason: "ContainerCreating".to_string(),
+            }),
+            ..Default::default()
+        },
+        "Running" => ContainerState {
+            running: Some(ContainerStateRunning {
+                started_at: time(run.started_at),
+            }),
+            ..Default::default()
+        },
+        "Succeeded" | "Failed" => {
+            let exit_code = match (run.exit_code, run.phase) {
+                (Some(code), _) => code,
+                (None, "Succeeded") => 0,
+                (None, _) => return None,
+            };
+            ContainerState {
+                terminated: Some(ContainerStateTerminated {
+                    exit_code,
+                    reason: if exit_code == 0 { "Completed" } else { "Error" }.to_string(),
+                    started_at: time(run.started_at),
+                    finished_at: time(run.finished_at),
+                }),
+                ..Default::default()
+            }
+        }
+        _ => return None,
+    };
+    let running = state.running.is_some();
+    Some(ContainerStatus {
+        name: container.name.clone(),
+        image: container.image.clone(),
+        ready: running,
+        started: running,
+        restart_count: 0,
+        state,
+    })
+}
+
+/// A force-failed run's `Failed` event message starts with a reason,
+/// as in `DeadlineExceeded: activeDeadlineSeconds (60s) exceeded`.
+/// Returns that reason and the whole message.
+fn failure_reason(message: &str) -> Option<(String, String)> {
+    let (reason, _) = message.split_once(':')?;
+    let is_reason = reason.starts_with(|c: char| c.is_ascii_uppercase())
+        && reason.chars().all(|c| c.is_ascii_alphanumeric());
+    is_reason.then(|| (reason.to_string(), message.to_string()))
+}
+
 pub async fn get_pod(
     State(pool): State<SqlitePool>,
     Path((namespace, name)): Path<(String, String)>,
 ) -> Result<Json<Pod>, (StatusCode, String)> {
     let row = sqlx::query(&format!(
-        "SELECT status, {RUN_FAILED_SQL}, created_at, spec FROM jobs WHERE namespace = ? AND name = ?"
+        "SELECT status, {RUN_FAILED_SQL}, created_at, spec, worker_vm_name, worker_ssh_ip, \
+                exit_code, completed_at, \
+                (SELECT MIN(timestamp) FROM events \
+                 WHERE events.job_id = jobs.id AND events.reason = 'ContainerRunning'), \
+                (SELECT message FROM events \
+                 WHERE events.job_id = jobs.id AND events.reason = 'Failed' \
+                 ORDER BY timestamp DESC LIMIT 1) \
+         FROM jobs WHERE namespace = ? AND name = ?"
     ))
     .bind(&namespace)
     .bind(&name)
@@ -120,6 +280,25 @@ pub async fn get_pod(
     let failed: bool = row.get(1);
     let spec: String = row.get(3);
     let container = container_for(&spec, &name);
+    let node_name: Option<String> = row.get(4);
+    let host_ip: Option<String> = row.get(5);
+    let phase = phase_for(&status, failed);
+    let run = Run {
+        phase,
+        scheduled: node_name.is_some(),
+        exit_code: row.get(6),
+        started_at: row.get(8),
+        finished_at: row.get(7),
+    };
+    let container_status = container_status_for(&container, &run);
+    let failed_message: Option<String> = row.get(9);
+    let (reason, message) = match (&container_status, phase) {
+        (None, "Failed") => failed_message
+            .as_deref()
+            .and_then(failure_reason)
+            .map_or((None, None), |(r, m)| (Some(r), Some(m))),
+        _ => (None, None),
+    };
 
     Ok(Json(Pod {
         api_version: "v1".to_string(),
@@ -133,9 +312,15 @@ pub async fn get_pod(
         },
         spec: PodSpec {
             containers: vec![container],
+            node_name,
         },
         status: PodStatus {
-            phase: phase_for(&status, failed).to_string(),
+            phase: phase.to_string(),
+            reason,
+            message,
+            host_ips: host_ip.iter().map(|ip| HostIp { ip: ip.clone() }).collect(),
+            host_ip,
+            container_statuses: container_status.into_iter().collect(),
         },
     }))
 }
@@ -291,6 +476,165 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    /// The cells `kubectl get pod -o wide` prints for the Pod:
+    /// READY, STATUS, RESTARTS, IP, NODE.
+    async fn printed(pool: &SqlitePool, name: &str) -> Vec<String> {
+        let pod = serde_json::to_value(fetch_pod(pool, name).await).unwrap();
+        let table = crate::table::to_table(
+            &pod,
+            "v1",
+            crate::table::IncludeObject::None,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let cells = table["rows"][0]["cells"].as_array().unwrap().clone();
+        [1, 2, 3, 5, 6]
+            .iter()
+            .map(|&i| cells[i].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn schedule(pool: &SqlitePool, name: &str) {
+        sqlx::query(
+            "UPDATE jobs SET worker_vm_name = 'kube-shim-worker-a', worker_ssh_ip = '203.0.113.7' \
+             WHERE name = ?",
+        )
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_event(pool: &SqlitePool, name: &str, reason: &str, message: &str, at: i64) {
+        sqlx::query(
+            "INSERT INTO events (id, job_id, reason, message, timestamp, type) \
+             SELECT ?, id, ?, ?, ?, 'Normal' FROM jobs WHERE name = ?",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(reason)
+        .bind(message)
+        .bind(at)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_unscheduled_pod_has_no_container_status() {
+        // Issue #159: no worker VM yet, like a real pod not yet bound
+        // to a node.
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job(&pool, "p1", "VolumeCreating", None).await;
+        let pod = fetch_pod(&pool, "p1").await;
+        assert!(pod.status.container_statuses.is_empty());
+        assert_eq!(pod.spec.node_name, None);
+        assert_eq!(
+            printed(&pool, "p1").await,
+            ["0/1", "Pending", "0", "<none>", "<none>"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scheduled_pending_pod_is_container_creating() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job(&pool, "p1", "VMCreating", None).await;
+        schedule(&pool, "p1").await;
+        let pod = fetch_pod(&pool, "p1").await;
+        assert_eq!(pod.spec.node_name.as_deref(), Some("kube-shim-worker-a"));
+        assert_eq!(pod.status.host_ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(
+            printed(&pool, "p1").await,
+            [
+                "0/1",
+                "ContainerCreating",
+                "0",
+                "<none>",
+                "kube-shim-worker-a"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_running_pod_is_ready() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job(&pool, "p1", "ContainerRunning", None).await;
+        schedule(&pool, "p1").await;
+        insert_event(&pool, "p1", "ContainerRunning", "", 1_764_158_400).await;
+        let pod = fetch_pod(&pool, "p1").await;
+        let status = &pod.status.container_statuses[0];
+        assert!(status.ready);
+        assert_eq!(status.restart_count, 0);
+        assert_eq!(
+            status.state.running.as_ref().unwrap().started_at.as_deref(),
+            Some("2025-11-26T12:00:00Z")
+        );
+        assert_eq!(
+            printed(&pool, "p1").await,
+            ["1/1", "Running", "0", "<none>", "kube-shim-worker-a"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_succeeded_pod_is_completed() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job(&pool, "p1", "Archived", None).await;
+        schedule(&pool, "p1").await;
+        set_exit_code(&pool, "p1", 0).await;
+        assert_eq!(
+            printed(&pool, "p1").await,
+            ["0/1", "Completed", "0", "<none>", "kube-shim-worker-a"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nonzero_exit_is_error_with_its_exit_code() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job(&pool, "p1", "VMTerminating", None).await;
+        schedule(&pool, "p1").await;
+        set_exit_code(&pool, "p1", 3).await;
+        let pod = fetch_pod(&pool, "p1").await;
+        let terminated = pod.status.container_statuses[0]
+            .state
+            .terminated
+            .as_ref()
+            .unwrap();
+        assert_eq!(terminated.exit_code, 3);
+        assert_eq!(printed(&pool, "p1").await[1], "Error");
+    }
+
+    #[tokio::test]
+    async fn test_force_failed_pod_shows_the_failure_reason() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job(&pool, "p1", "Archived", None).await;
+        schedule(&pool, "p1").await;
+        insert_event(
+            &pool,
+            "p1",
+            "Failed",
+            "DeadlineExceeded: activeDeadlineSeconds (60s) exceeded",
+            1,
+        )
+        .await;
+        let pod = fetch_pod(&pool, "p1").await;
+        assert!(pod.status.container_statuses.is_empty());
+        assert_eq!(pod.status.reason.as_deref(), Some("DeadlineExceeded"));
+        assert_eq!(printed(&pool, "p1").await[..2], ["0/1", "DeadlineExceeded"]);
+    }
+
+    #[test]
+    fn test_failure_reason() {
+        assert_eq!(
+            failure_reason("StateTimeout: stuck in VMCreating").map(|(r, _)| r),
+            Some("StateTimeout".to_string())
+        );
+        assert_eq!(
+            failure_reason("Transitioned from Succeeded to Failed"),
+            None
+        );
+        assert_eq!(failure_reason("deleted by user: x"), None);
     }
 
     #[tokio::test]

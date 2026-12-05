@@ -1583,7 +1583,7 @@ mod tests {
         );
         assert!(table["rows"][0].get("conditions").is_none());
 
-        // kube-shim's own minimal Pod: just a phase.
+        // A Pod with just a phase, as kube-shim served before issue #159.
         let pod = json!({
             "kind": "Pod",
             "metadata": {"name": "q", "creationTimestamp": "2026-11-26T11:00:00Z"},

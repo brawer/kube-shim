@@ -95,6 +95,10 @@ pub struct Server {
     pub state: String,
     pub public_ipv4: Option<String>,
     pub public_ipv6: Option<String>,
+    /// The server's IPv4 address on the provider's private network
+    /// (UpCloud's "utility" network), if it has one -- the Node's
+    /// `InternalIP` (issue #159).
+    pub private_ipv4: Option<String>,
     /// The provider's ID for the disk the server boots from, if the
     /// response listed it -- the cost report's `ResourceId` for the
     /// boot disk's charge (issue #148).
@@ -295,6 +299,7 @@ mod tests {
             state: state.to_string(),
             public_ipv4: None,
             public_ipv6: None,
+            private_ipv4: None,
             boot_disk_id: None,
         }
     }
