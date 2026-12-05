@@ -15,6 +15,23 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
+/// The one container a job run has: `containers[0]` of the job's pod
+/// template, which is the only container kube-shim runs.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Container {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+/// `kubectl logs` reads `spec.containers[0].name` to pick the container
+/// when none is given, and panics if the list is empty (issue #155), so
+/// it always holds exactly one entry.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PodSpec {
+    pub containers: Vec<Container>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PodStatus {
     pub phase: String,
@@ -26,7 +43,28 @@ pub struct Pod {
     pub api_version: String,
     pub kind: String,
     pub metadata: ObjectMeta,
+    pub spec: PodSpec,
     pub status: PodStatus,
+}
+
+/// The pod's one container, from `template.spec.containers[0]` of the
+/// stored job spec. A real Job always names its container; a spec
+/// without one (or one that doesn't parse) falls back to the pod's own
+/// name, so the list is never empty.
+fn container_for(job_spec: &str, pod_name: &str) -> Container {
+    let spec: serde_json::Value = serde_json::from_str(job_spec).unwrap_or_default();
+    let container = spec.pointer("/template/spec/containers/0");
+    let field = |key: &str| {
+        container
+            .and_then(|c| c.get(key))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Container {
+        name: field("name").unwrap_or_else(|| pod_name.to_string()),
+        image: field("image"),
+    }
 }
 
 /// Maps this project's own job state machine
@@ -64,7 +102,7 @@ pub async fn get_pod(
     Path((namespace, name)): Path<(String, String)>,
 ) -> Result<Json<Pod>, (StatusCode, String)> {
     let row = sqlx::query(&format!(
-        "SELECT status, {RUN_FAILED_SQL}, created_at FROM jobs WHERE namespace = ? AND name = ?"
+        "SELECT status, {RUN_FAILED_SQL}, created_at, spec FROM jobs WHERE namespace = ? AND name = ?"
     ))
     .bind(&namespace)
     .bind(&name)
@@ -77,6 +115,8 @@ pub async fn get_pod(
     };
     let status: String = row.get(0);
     let failed: bool = row.get(1);
+    let spec: String = row.get(3);
+    let container = container_for(&spec, &name);
 
     Ok(Json(Pod {
         api_version: "v1".to_string(),
@@ -87,6 +127,9 @@ pub async fn get_pod(
             uid: None,
             creation_timestamp: Some(super::secret::rfc3339(row.get(2))),
             ..Default::default()
+        },
+        spec: PodSpec {
+            containers: vec![container],
         },
         status: PodStatus {
             phase: phase_for(&status, failed).to_string(),
@@ -121,6 +164,10 @@ mod tests {
     }
 
     async fn get_phase(pool: &SqlitePool, name: &str) -> String {
+        fetch_pod(pool, name).await.status.phase
+    }
+
+    async fn fetch_pod(pool: &SqlitePool, name: &str) -> Pod {
         let response = router(pool.clone())
             .oneshot(
                 axum::http::Request::builder()
@@ -134,8 +181,42 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let pod: Pod = serde_json::from_slice(&body).unwrap();
-        pod.status.phase
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_spec_names_the_job_templates_container() {
+        // Issue #155: `kubectl logs <pod>` indexes spec.containers[0]
+        // and panicked on a Pod without one.
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job(&pool, "p1", "ContainerRunning", None).await;
+        sqlx::query("UPDATE jobs SET spec = ? WHERE name = 'p1'")
+            .bind(
+                serde_json::json!({"template": {"spec": {"containers": [
+                    {"name": "osmdiffs", "image": "ghcr.io/example/osmdiffs:1"}
+                ]}}})
+                .to_string(),
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        let pod = fetch_pod(&pool, "p1").await;
+        assert_eq!(pod.spec.containers.len(), 1);
+        assert_eq!(pod.spec.containers[0].name, "osmdiffs");
+        assert_eq!(
+            pod.spec.containers[0].image.as_deref(),
+            Some("ghcr.io/example/osmdiffs:1")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spec_without_a_container_name_falls_back_to_the_pod_name() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job(&pool, "p1", "Archived", None).await;
+        let pod = fetch_pod(&pool, "p1").await;
+        assert_eq!(pod.spec.containers.len(), 1);
+        assert_eq!(pod.spec.containers[0].name, "p1");
+        assert_eq!(pod.spec.containers[0].image, None);
     }
 
     #[tokio::test]
