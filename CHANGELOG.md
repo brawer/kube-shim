@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.3](https://github.com/brawer/kube-shim/compare/v0.5.2...v0.5.3) (2026-12-05)
+
+
+### 🐞 Bug Fixes
+
+* fill the Pod and Node fields kubectl get prints ([#159](https://github.com/brawer/kube-shim/issues/159)) ([#165](https://github.com/brawer/kube-shim/issues/165)) ([9bd5d64](https://github.com/brawer/kube-shim/commit/9bd5d64695616d1858d99f7a123e700267b30e4b))
+* give the synthetic Pod a container so kubectl logs works ([#163](https://github.com/brawer/kube-shim/issues/163)) ([ab3b654](https://github.com/brawer/kube-shim/commit/ab3b654698978457619eb55bcccee105b97faa16))
+* give the synthetic Pod a spec.containers entry so kubectl logs works ([#155](https://github.com/brawer/kube-shim/issues/155)) ([ab3b654](https://github.com/brawer/kube-shim/commit/ab3b654698978457619eb55bcccee105b97faa16))
+* reject a /log ?container= that isn't the pod's container ([#164](https://github.com/brawer/kube-shim/issues/164)) ([3b45123](https://github.com/brawer/kube-shim/commit/3b45123e4219a8412b6464d10f4b5334efe6fee1))
+* show why a worker never accepted SSH in ContainerConfiguring ([#161](https://github.com/brawer/kube-shim/issues/161)) ([1827ce1](https://github.com/brawer/kube-shim/commit/1827ce10e6a1abbbbd5e5120bdf0421e37acca3d)), closes [#160](https://github.com/brawer/kube-shim/issues/160)
+
 ## [0.5.2](https://github.com/brawer/kube-shim/compare/v0.5.1...v0.5.2) (2026-11-26)
 
 
