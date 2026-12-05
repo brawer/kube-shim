@@ -88,7 +88,9 @@
 //! resource to reach a target state it hasn't reached *yet* is not a
 //! failure -- normal boot time, normal propagation lag, normal container
 //! runtime -- so it only logs at `debug` and never touches
-//! `retry_count`/`last_error`. Phase 11 closes the gap this used to leave
+//! `retry_count`/`last_error`. (`ContainerConfiguring` waiting for a
+//! fresh worker's SSH is polling too, but keeps the SSH error in
+//! `last_error` so a StateTimeout can say why, issue #160.) Phase 11 closes the gap this used to leave
 //! open (a resource that never reaches its target state polling
 //! silently forever) with a *separate* mechanism layered on top in
 //! `advance_all` -- the uniform stuck-state timeout, driven by
@@ -171,6 +173,16 @@ const RETRY_ESCALATION_THRESHOLD: i64 = 5 * 60;
 /// Once the container has an ID, only `activeDeadlineSeconds` bounds its
 /// runtime, as in Kubernetes.
 const CONTAINER_START_TIMEOUT: i64 = 30 * 60;
+
+/// Start of the `last_error` that `ContainerConfiguring` records while the
+/// worker doesn't accept SSH yet (issue #160). A StateTimeout in that state
+/// quotes it, so the reason the worker was unreachable isn't lost.
+const SSH_WAIT_ERROR_PREFIX: &str = "SSH to worker ";
+
+/// How often a worker that still doesn't accept SSH gets logged at `warn`
+/// (issue #160). Healthy workers accept SSH within about 10 seconds, so
+/// waits shorter than this stay at `debug`.
+const SSH_WAIT_LOG_INTERVAL: i64 = 60;
 
 /// Reads the end of the worker script's status file, where the DNS
 /// setup, the image pull's errors and "Starting container..." are
@@ -425,7 +437,8 @@ pub async fn advance_all_until(
     shutdown: &Shutdown,
 ) -> Result<usize> {
     let rows = sqlx::query(
-        "SELECT id, name, namespace, status, spec, last_transition_time, created_at FROM jobs WHERE status != ?",
+        "SELECT id, name, namespace, status, spec, last_transition_time, created_at, last_error \
+         FROM jobs WHERE status != ?",
     )
     .bind(TERMINAL_STATE)
     .fetch_all(pool)
@@ -445,6 +458,7 @@ pub async fn advance_all_until(
         let spec_str: String = row.get(4);
         let last_transition_time: Option<i64> = row.get(5);
         let created_at: i64 = row.get(6);
+        let last_error: Option<String> = row.get(7);
 
         let Some(next) = next_state(&status) else {
             tracing::warn!(
@@ -487,17 +501,22 @@ pub async fn advance_all_until(
             // longer timeout for a container that never started.
             let stuck_since = last_transition_time.unwrap_or(created_at);
             if status != "ContainerRunning" && now - stuck_since > RETRY_ESCALATION_THRESHOLD {
-                force_failed(
-                    pool,
-                    &id,
-                    &namespace,
-                    &name,
-                    &format!(
-                        "StateTimeout: stuck in {status} for over {RETRY_ESCALATION_THRESHOLD}s"
-                    ),
-                    now,
-                )
-                .await?;
+                let mut reason = format!(
+                    "StateTimeout: stuck in {status} for over {RETRY_ESCALATION_THRESHOLD}s"
+                );
+                if status == "ContainerConfiguring" {
+                    // Issue #160: say why the worker couldn't be reached,
+                    // and what UpCloud reported about it, before cleanup
+                    // deletes it.
+                    let ssh_error = last_error
+                        .as_deref()
+                        .filter(|e| e.starts_with(SSH_WAIT_ERROR_PREFIX));
+                    if let Some(ssh_error) = ssh_error {
+                        reason.push_str(&format!(" (last error: {ssh_error})"));
+                    }
+                    record_worker_server_state(pool, ctx, &id, &namespace, &name).await?;
+                }
+                force_failed(pool, &id, &namespace, &name, &reason, now).await?;
                 advanced += 1;
                 continue;
             }
@@ -1256,8 +1275,10 @@ async fn resolve_container_config(
 ///
 /// The env is resolved again here, not reused from `VMPending`'s check,
 /// so the container gets the Secret values as they are now. An SSH
-/// connection that isn't up yet is a polling case (still booting); a
-/// resolution error or a failed remote write is a failed attempt.
+/// connection that isn't up yet is a polling case (still booting), but
+/// its error is kept in `last_error` and logged at `warn` once the wait
+/// passes `SSH_WAIT_LOG_INTERVAL` (see `record_ssh_wait`); a resolution
+/// error or a failed remote write is a failed attempt.
 async fn handle_container_configuring(
     pool: &SqlitePool,
     ctx: &JobContext,
@@ -1342,9 +1363,9 @@ async fn handle_container_configuring(
                 return Ok(false);
             }
             Err(err) => {
-                tracing::debug!(
-                    "job {namespace}/{name}: SSH to worker {ip} not ready yet, will retry: {err}"
-                );
+                let error = format!("{SSH_WAIT_ERROR_PREFIX}{ip}: {err}");
+                record_ssh_wait(pool, job_id, namespace, name, &error, last_transition_time)
+                    .await?;
                 return Ok(false);
             }
         }
@@ -1579,6 +1600,99 @@ async fn handle_container_running(
     } else {
         "Failed"
     }))
+}
+
+/// Keeps the SSH error of a worker that doesn't accept SSH yet in
+/// `last_error` (issue #160), without counting it as a failed attempt:
+/// a fresh VM's sshd coming up is expected to take a few seconds. The
+/// wait is logged at `debug` for its first `SSH_WAIT_LOG_INTERVAL`, then
+/// at `warn` about once per interval and whenever the error changes, so a
+/// worker that never comes up is visible at the default log level.
+async fn record_ssh_wait(
+    pool: &SqlitePool,
+    job_id: &str,
+    namespace: &str,
+    name: &str,
+    error: &str,
+    last_transition_time: Option<i64>,
+) -> Result<()> {
+    let now = Utc::now().timestamp();
+    let (previous, previous_at): (Option<String>, i64) =
+        sqlx::query_as("SELECT last_error, updated_at FROM jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_one(pool)
+            .await?;
+    sqlx::query("UPDATE jobs SET last_error = ?, updated_at = ? WHERE id = ?")
+        .bind(error)
+        .bind(now)
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+
+    let entered = last_transition_time.unwrap_or(now);
+    let previous_wait_at = previous
+        .as_deref()
+        .filter(|e| e.starts_with(SSH_WAIT_ERROR_PREFIX))
+        .map(|_| previous_at);
+    let changed = previous.as_deref() != Some(error);
+    let waited = now - entered;
+    if ssh_wait_log_due(entered, previous_wait_at, now)
+        || (changed && waited >= SSH_WAIT_LOG_INTERVAL)
+    {
+        tracing::warn!(
+            "job {namespace}/{name}: worker still not accepting SSH after {waited}s, \
+             will retry: {error}"
+        );
+    } else {
+        tracing::debug!(
+            "job {namespace}/{name}: worker not accepting SSH yet, will retry: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// Whether a still-unreachable worker is due a `warn` line: once the wait
+/// since `entered` has reached `SSH_WAIT_LOG_INTERVAL`, the first failure
+/// in each interval logs. `previous` is when the last SSH failure for this
+/// wait was recorded, if any.
+fn ssh_wait_log_due(entered: i64, previous: Option<i64>, now: i64) -> bool {
+    let interval = |t: i64| (t - entered) / SSH_WAIT_LOG_INTERVAL;
+    interval(now) >= 1 && previous.is_none_or(|p| interval(p) < interval(now))
+}
+
+/// Records what UpCloud reports about a worker that never accepted SSH
+/// (issue #160) as a `WorkerUnreachable` warning event, just before the
+/// StateTimeout tears it down: the server state and its public IPv4.
+/// Best-effort: an unknown VM or a failed lookup just leaves no event.
+async fn record_worker_server_state(
+    pool: &SqlitePool,
+    ctx: &JobContext,
+    job_id: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<()> {
+    if ctx.dry_run {
+        return Ok(());
+    }
+    let Some(vm_id) = worker_vm_id(pool, job_id).await? else {
+        return Ok(());
+    };
+    let server = match ctx.provider.get_server(&vm_id).await {
+        Ok(server) => server,
+        Err(err) => {
+            tracing::warn!(
+                "job {namespace}/{name}: looking up unreachable worker VM {vm_id} failed: {err}"
+            );
+            return Ok(());
+        }
+    };
+    let message = format!(
+        "worker VM {vm_id} never accepted SSH; UpCloud reports state {:?}, public IPv4 {}",
+        server.state,
+        server.public_ipv4.as_deref().unwrap_or("none"),
+    );
+    tracing::warn!("job {namespace}/{name}: {message}");
+    record_event(pool, Some(job_id), "WorkerUnreachable", &message, "Warning").await
 }
 
 /// Records the end of the worker's `/tmp/job-status.txt` as a
@@ -3116,10 +3230,106 @@ mod tests {
         .await;
 
         assert_eq!(advance_all(&pool, &ctx).await.unwrap(), 0);
-        assert_eq!(
-            job_status_and_error(&pool).await,
-            ("ContainerConfiguring".to_string(), None)
+        let (status, last_error) = job_status_and_error(&pool).await;
+        assert_eq!(status, "ContainerConfiguring");
+        // Issue #160: the SSH error is kept, but not as a failed attempt.
+        let last_error = last_error.unwrap();
+        assert!(
+            last_error.starts_with("SSH to worker 127.0.0.1: "),
+            "{last_error}"
         );
+        let retry_count: i64 = sqlx::query_scalar("SELECT retry_count FROM jobs WHERE id = 'j1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(retry_count, 0);
+    }
+
+    #[test]
+    fn test_ssh_wait_log_due_once_per_interval_after_the_first() {
+        let entered = 1000;
+        // Quiet during the first interval: a fresh VM's sshd takes ~10s.
+        assert!(!ssh_wait_log_due(entered, None, entered + 10));
+        assert!(!ssh_wait_log_due(entered, Some(entered + 10), entered + 59));
+        // First failure in each later interval logs, the rest don't.
+        assert!(ssh_wait_log_due(entered, Some(entered + 59), entered + 60));
+        assert!(!ssh_wait_log_due(entered, Some(entered + 60), entered + 90));
+        assert!(ssh_wait_log_due(entered, Some(entered + 90), entered + 125));
+        // First failure seen at all, already late (e.g. after a restart).
+        assert!(ssh_wait_log_due(entered, None, entered + 200));
+    }
+
+    #[tokio::test]
+    async fn test_container_configuring_timeout_reports_ssh_error_and_server_state() {
+        let app = axum::Router::new().route(
+            "/1.3/server/:uuid",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "server": {"uuid": "srv1", "title": "t", "state": "maintenance",
+                               "ip_addresses": {"ip_address": [
+                                   {"access": "public", "family": "IPv4", "address": "1.2.3.4"}
+                               ]}}
+                }))
+            }),
+        );
+        let provider = crate::providers::upcloud::tests::mock_server(app).await;
+        let mut ctx = mock_ctx(false);
+        ctx.provider = Arc::new(provider);
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job_with_spec(
+            &pool,
+            "ContainerConfiguring",
+            &osmdiffs_spec(),
+            Some("1.2.3.4"),
+        )
+        .await;
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "UPDATE jobs SET last_transition_time = ?, \
+             last_error = 'SSH to worker 1.2.3.4: connection timed out after 10s' WHERE id = 'j1'",
+        )
+        .bind(now - (RETRY_ESCALATION_THRESHOLD + 1))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(advance_all(&pool, &ctx).await.unwrap(), 1);
+        let (status, last_error) = job_status_and_error(&pool).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            last_error.unwrap(),
+            format!(
+                "StateTimeout: stuck in ContainerConfiguring for over \
+                 {RETRY_ESCALATION_THRESHOLD}s (last error: SSH to worker 1.2.3.4: \
+                 connection timed out after 10s)"
+            )
+        );
+        let message: String = sqlx::query_scalar(
+            "SELECT message FROM events WHERE job_id = 'j1' AND reason = 'WorkerUnreachable'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(message.contains("state \"maintenance\""), "{message}");
+        assert!(message.contains("1.2.3.4"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_state_timeout_ignores_an_unrelated_last_error() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        insert_job_with_spec(&pool, "VolumeAttached", &osmdiffs_spec(), Some("1.2.3.4")).await;
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "UPDATE jobs SET last_transition_time = ?, last_error = 'attach failed' WHERE id = 'j1'",
+        )
+        .bind(now - (RETRY_ESCALATION_THRESHOLD + 1))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(advance_all(&pool, &mock_ctx(false)).await.unwrap(), 1);
+        let last_error = job_status_and_error(&pool).await.1.unwrap();
+        assert!(!last_error.contains("attach failed"), "{last_error}");
     }
 
     #[tokio::test]
